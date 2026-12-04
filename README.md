@@ -95,6 +95,8 @@ pod.sh, no ssh, no rsync.
     a job that can resume also:     "progress": "progress", "resumable": true,
                                      "resume_from": ["result/manifest.json", "solve.log"]
     a job whose log streams home:   "bring_home_every_s": 10, "bring_home": ["solve.log"]
+    a job on a stock image:          "requires": {"image": "mcr.microsoft.com/playwright:v1.65.1-noble",
+                                                  "gpu": "none", "podd_boot": 1}
 
 `JOB` -> `RUNNING` (podd claimed it) -> `DONE` (+ `used`: the pod's facts, + `timings`: ship_bytes, ship_s, wait_s,
 command_wall_s, pull_s) or `FAILED` (why, the traceback, command.log's tail), or back to `JOB` (a resumable job podd
@@ -108,6 +110,8 @@ stopped part-way, + a record in `attempts`).
   what podd creates the pod with when it is more than the default (30 GB on a GPU pod, 20 on a CPU pod; a CPU pod
   gets 1 vCPU for every 10 GB, so a large disk makes it larger), matched against RunPod's `disk` for the
   pod; every other key is matched against the facts the image declares in `/etc/podd-facts.json` (below).
+  `podd_boot` (only `1`): the image is a stock one, and podd starts its pod with `boot-stock-image.sh`, which
+  declares that one fact (Images, below).
 - `cpu` (cores, or `"all"`: the pod's whole quota, alone), `gpu_memory_gb`, `ram_gb`: what it uses, packed against
   what podd measured the pod has.
 - `expected_s` (required): its wall time ALONE on a FAST host. podd's drain estimate, and the deadline:
@@ -145,6 +149,19 @@ image may not declare those.
 A pod whose image declares no facts is refused. Nothing is installed on a pod: a pod from the image runs jobs as soon
 as ssh answers.
 
+A STOCK image (one you did not build for podd: no sshd, no `/etc/podd-facts.json`; Ubuntu or Debian with `apt-get`,
+running as root, e.g. `mcr.microsoft.com/playwright:v1.65.1-noble`) runs when the job requires `"podd_boot": 1`. podd
+then creates the pod with a start command of its own, `src/podd/boot-stock-image.sh` (`pod.sh create` / `create-cpu`
+with `POD_SH_START_SCRIPT`: RunPod REST v2 `entrypoint ["/bin/bash", "-c"]`, `cmd [the script]`), which replaces
+the image's own ENTRYPOINT / CMD and, at container start: apt-get installs what is missing of openssh-server, rsync,
+tini, procps; writes the container's environment to `/etc/environment` for ssh sessions (`PUBLIC_KEY` left out);
+puts `PUBLIC_KEY` in root's `authorized_keys`, makes host keys; writes `/etc/podd-facts.json` `{"podd_boot": 1}`;
+starts sshd; and execs `tini -- sleep infinity` (it reaps podd's jobs). Any failure is said on the container's log
+(`(╯°□°)╯`) and ends the container, so `pod.sh create` fails on RunPod's restarts: a boot failure, never a pod
+that is up and unreachable. Such a boot is longer (the image pull, plus ~20-80 s of apt-get: 76 s measured for
+the playwright image, 2026-12-03): it must be up within the boot deadline, 3 x `boot_seconds` (450 s at the
+default 150); raise `boot_seconds` if the journal's "ssh up N s after create" comes near it.
+
 ## What podd runs for one job
 
 On pod `<name>` (`J=/workspace/jobs/<digest>-<stage>`):
@@ -178,10 +195,10 @@ podd-c1 .. podd-c<max_pods.cpu>). The key comes from `$SECRETS` (`src/podd/secre
     pod.sh recorded                      # the pods recorded here
     pod.sh account                       # every pod the RunPod account has: the leak check
 
-`create` passes `imageName`, `ports` 22/tcp, the container disk podd asks (30 GB unless a job requires more), no volume,
+`create` passes `image`, `ports` 22/tcp, the container disk podd asks (30 GB unless a job requires more), no volume,
 no `allowedCudaVersions` (any host: podd checks the driver itself), any datacenter (or, given ones to
-avoid, `dataCenterIds` = pod.sh's `RUNPOD_DATACENTERS` less them), and no `PUBLIC_KEY` (RunPod injects the account's
-ssh keys). It writes the `runpod-<name>` block of `~/.ssh/config`: the key, `BatchMode`, `ConnectTimeout 10`,
+avoid, `dataCenterIds` = pod.sh's `RUNPOD_DATACENTERS` less them), no `PUBLIC_KEY` (RunPod injects the account's
+ssh keys), and no start command (the image's own) unless `POD_SH_START_SCRIPT` names one (a stock image's). It writes the `runpod-<name>` block of `~/.ssh/config`: the key, `BatchMode`, `ConnectTimeout 10`,
 `ServerAliveInterval 15` x `ServerAliveCountMax 4` (a dropped connection fails in ~60 s instead of hanging) and
 `ControlMaster auto` / `ControlPersist 600` (every ssh / rsync to the pod is a channel on ONE connection). A pod is
 never stopped and restarted (a stopped pod is pinned to its host's GPUs): delete it and create another. Pod disk dies

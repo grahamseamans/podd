@@ -69,7 +69,9 @@ alias runpod-<name>).
 
 EACH POD'S LIFE. Booting: `pod.sh create` in its own thread (never in a datacenter recorded slow for its kind, unless
 its set is waiting for a pod: below; never in one recorded for an old driver), then podd
-ships podd-run.sh and reads the facts. OLD DRIVER (2026-10-29): a GPU create asks RunPod for any host (RunPod's
+ships podd-run.sh and reads the facts. A set requiring podd_boot 1 (a STOCK image: no sshd, no facts) has its pod
+created with podd's start command, boot-stock-image.sh (Pod.create_environment), which installs what podd needs,
+starts sshd and writes the facts {"podd_boot": 1}. OLD DRIVER (2026-10-29): a GPU create asks RunPod for any host (RunPod's
 allowedCudaVersions enum stops at 13.0, so a list of versions shut out every newer driver, and the only stock under the
 cap was on such hosts); a GPU pod whose measured cuda_version is below min_cuda_version (compared as integer tuples)
 is deleted at once, its datacenter avoided by GPU creates for OLD_DRIVER_DATACENTER_HOURS even while its set waits
@@ -234,6 +236,8 @@ POD_JOBS = "/workspace/jobs"
 RUNNER_SCRIPT = PACKAGE_DIRECTORY / "podd-run.sh"
 RUNNER_ON_THE_POD = "/workspace/podd/podd-run.sh"    # shipped once per pod (Pod.boot)
 FACTS_ON_THE_POD = "/etc/podd-facts.json"           # what the image declares (README.md "Images")
+STOCK_IMAGE_BOOT_SCRIPT = PACKAGE_DIRECTORY / "boot-stock-image.sh"   # a set requiring podd_boot 1 starts its pods
+                                                     # with it: a stock image made one podd can run (README.md "Images")
 # the card, then nvidia-smi's own summary for the driver's CUDA version, or "none" when the pod has no nvidia-smi (a
 # CPU pod: RunPod's container runtime injects it only with a card). The summary's "CUDA Version: X.Y" is the CUDA
 # driver API version, cuDriverGetVersion()'s (NVIDIA's cuda-python, cuda/pathfinder/_utils/driver_info.py: "the version
@@ -840,18 +844,28 @@ class Pod:
         return [str(POD_SCRIPT), "create", self.name, image, ",".join(self.cards),
                 str(math.ceil(self.requires.get("cpu_min", 1))), str(container_disk_gb(self.requires)), *avoid]
 
+    def create_environment(self):
+        """What pod.sh create / create-cpu gets in its environment beyond podd's own: POD_SH_START_SCRIPT, the stock
+        image's boot script, for a set requiring podd_boot 1 (job_contract.PODD_BOOT_FACT: the facts that script
+        writes); nothing for every other set (the image starts itself)."""
+        if self.requires.get(job_contract.PODD_BOOT_FACT) == 1:
+            return {"POD_SH_START_SCRIPT": str(STOCK_IMAGE_BOOT_SCRIPT)}
+        return {}
+
     def boot(self):
         """pod.sh create, ship podd-run.sh, read the facts once; ready, old driver, mismatch, or boot failed, with the
         reason."""
         command = self.create_command()
-        say(f"{self.name}: {' '.join(command[1:])} (＾_＾)")
+        create_environment = self.create_environment()
+        said_environment = "".join(f"{key}={value} " for key, value in create_environment.items())
+        say(f"{self.name}: {said_environment}{' '.join(command[1:])} (＾_＾)")
         started_s = time.time()
         try:
             if not self.cards:
                 raise PodError(f"no card or CPU flavor to ask for {self.requires} (podd opens a pod only with one)")
             # pod.sh's stderr goes on to the journal line by line, and its last lines are kept: RunPod's answer
             self.create_process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                                   text=True)
+                                                   text=True, env={**os.environ, **create_environment})
             said = []
             for line in self.create_process.stderr:
                 sys.stderr.write(line)

@@ -17,7 +17,8 @@ create failed after RunPod made it) while a job no pod can hold still fails at o
 fails the real pod.sh create in seconds (and an answer it does not know, at once), the deadline
 scales with expected_s and the pod's slowness, a CPU pod has its own price cap (max_cpu_price_per_hour, the cards' cap
 unless set), a running job's command.log and bring_home files come home every bring_home_every_s (a failed pull is
-loud, never fatal), and podd imports nothing but the standard library.
+loud, never fatal), a set requiring podd_boot 1 (a stock image) and only it has its pod created with
+boot-stock-image.sh as RunPod's start command, and podd imports nothing but the standard library.
 
     PYTHONPATH=src /usr/bin/python3 tests/test_podd.py      (from the repo root; or with podd installed; ~7 s)
     PYTHONPATH=src /usr/bin/python3 tests/test_podd.py boot  (only the tests whose name holds every word given)
@@ -2035,6 +2036,93 @@ def test_run_the_job_hands_the_wait_a_bring_home_only_when_the_job_asks_for_one(
                 assert pulled == [("podd-c1", podd.remote_directory(stage), stage, job)], pulled
     finally:
         podd.bring_home_while_running = saved
+
+
+# 7f. A STOCK IMAGE (2026-12-03: mcr.microsoft.com/playwright:v1.65.1-noble for 2sl-tile's test gate: no sshd, no
+# /etc/podd-facts.json): a set requiring podd_boot 1 has its pod started by podd's boot-stock-image.sh
+def test_a_job_requiring_podd_boot_keeps_the_contract_and_only_the_value_1_is_taken():
+    stock = {"image": "mcr.microsoft.com/playwright:v1.65.1-noble", "gpu": "none", "podd_boot": 1}
+    assert podjobs.job_problems(a_cpu_job(requires=stock)) == []
+    for wrong in (2, "1", True, [1], 1.0):
+        problems = "\n".join(podjobs.job_problems(a_cpu_job(requires={**stock, "podd_boot": wrong})))
+        assert "`requires.podd_boot` must be 1" in problems, (wrong, problems)
+    assert podd.unmet_requirements(stock, {**FACTS_CPU, "image": stock["image"], "podd_boot": 1}) == [], \
+        "matched against the facts the boot script writes"
+    assert "declares no 'podd_boot'" in podd.unmet_requirements(stock, {**FACTS_CPU, "image": stock["image"]})[0]
+
+
+def test_only_a_set_requiring_podd_boot_creates_its_pod_with_the_stock_image_boot_script():
+    secrets = Path(tempfile.mkdtemp(prefix="podd-stock-"))
+    for requires, kind_arguments in (({**CPU_REQUIRES, "podd_boot": 1}, {"vcpu": 8}),
+                                     ({"image": IMAGE_A, "podd_boot": 1}, {})):
+        pod = podd.Pod("podd-x1", secrets, requires, {"min_cuda_version": "12.8"}, ["cpu3c"], 1, **kind_arguments)
+        assert pod.create_environment() == {"POD_SH_START_SCRIPT": str(podd.STOCK_IMAGE_BOOT_SCRIPT)}, requires
+    for requires, kind_arguments in ((CPU_REQUIRES, {"vcpu": 8}), ({"image": IMAGE_A, "solver_version": 1}, {})):
+        pod = podd.Pod("podd-x1", secrets, requires, {"min_cuda_version": "12.8"}, ["cpu3c"], 1, **kind_arguments)
+        assert pod.create_environment() == {}, ("every image podd did not boot starts itself", requires)
+    # the boot's pod.sh create gets it in its environment: a fake pod.sh says what it got and answers no stock
+    fake = secrets / "pod.sh"
+    fake.write_text("#!/usr/bin/env bash\necho \"start script: '${POD_SH_START_SCRIPT:-}'\" >&2\nexit 75\n")
+    fake.chmod(0o755)
+    saved = podd.POD_SCRIPT
+    podd.POD_SCRIPT = fake
+    try:
+        for requires, said in (({"image": IMAGE_A, "podd_boot": 1}, f"'{podd.STOCK_IMAGE_BOOT_SCRIPT}'"),
+                               ({"image": IMAGE_A}, "''")):
+            pod = podd.Pod("podd-x1", secrets, requires, {"min_cuda_version": "12.8"}, ["NVIDIA A40"], 1)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pod.boot()
+            assert pod.state == "no stock" and f"start script: {said}" in pod.problem, (requires, pod.problem)
+    finally:
+        podd.POD_SCRIPT = saved
+    script = podd.STOCK_IMAGE_BOOT_SCRIPT.read_text()
+    assert podd.STOCK_IMAGE_BOOT_SCRIPT.is_file() and os.access(podd.STOCK_IMAGE_BOOT_SCRIPT, os.X_OK)
+    assert subprocess.run(["bash", "-n", str(podd.STOCK_IMAGE_BOOT_SCRIPT)]).returncode == 0
+    for step in ('printf \'{"podd_boot": 1}\\n\' > /etc/podd-facts.json', "/usr/sbin/sshd", "exec tini -- sleep infinity"):
+        assert step in script, step
+    assert script.index("/etc/podd-facts.json\n") < script.index("\n/usr/sbin/sshd\n"), \
+        "the facts exist before sshd answers: podd reads them the moment ssh is up"
+
+
+def test_pod_sh_create_sends_the_start_script_as_runpods_start_command_only_when_given_one():
+    """The REAL pod.sh create and create-cpu against a fake curl (RunPod answering no stock): POD_SH_START_SCRIPT
+    becomes REST v2's entrypoint ["/bin/bash", "-c"] + cmd [the script's text]; without it the body has neither (the
+    image's own start); a named script that is not there fails the create loudly before any request."""
+    root = Path(tempfile.mkdtemp(prefix="podsh-start-"))
+    (root / ".secrets" / "runpod").mkdir(mode=0o700, parents=True)
+    (root / ".secrets" / "runpod" / "api_key").write_text("not-a-key\n")
+    (root / "bin").mkdir()
+    fake_curl = root / "bin" / "curl"
+    fake_curl.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$HOME/curl-args\"\n"
+                         "printf '%s\\n500' '{\"error\":\"create pod: There are no instances currently available\"}'\n")
+    fake_curl.chmod(0o755)
+    environment = {**os.environ, "HOME": str(root), "PATH": f"{root / 'bin'}:{os.environ['PATH']}"}
+    environment.pop("PODD_SECRETS", None)
+    environment.pop("POD_SH_START_SCRIPT", None)
+    script_text = podd.STOCK_IMAGE_BOOT_SCRIPT.read_text()
+
+    def create(arguments, start_script=None):
+        (root / "curl-args").unlink(missing_ok=True)
+        extra = {"POD_SH_START_SCRIPT": str(start_script)} if start_script else {}
+        return subprocess.run([str(PACKAGE_DIRECTORY / "pod.sh"), *arguments], capture_output=True, text=True,
+                              env={**environment, **extra}, stdin=subprocess.DEVNULL)
+
+    for arguments in (("create", "podd-9", IMAGE_A, "NVIDIA A40", "8", "30"),
+                      ("create-cpu", "podd-9", IMAGE_A, "cpu3c", "8", "20")):
+        for start_script in (None, podd.STOCK_IMAGE_BOOT_SCRIPT):
+            created = create(arguments, start_script)
+            assert created.returncode == podd.POD_SH_NO_STOCK_EXIT, (arguments, created.returncode, created.stderr)
+            sent = (root / "curl-args").read_text().splitlines()
+            body = json.loads(sent[sent.index("--data") + 1])
+            assert set(body) <= CREATE_POD_REQUEST_FIELDS and body["startSsh"] is True, body
+            if start_script is None:
+                assert "entrypoint" not in body and "cmd" not in body and "args" not in body, (arguments, body)
+            else:
+                assert body["entrypoint"] == ["/bin/bash", "-c"] and body["cmd"] == [script_text], arguments
+                assert "args" not in body, "v2 takes args with entrypoint / cmd only when they say the same"
+        missing = create(arguments, root / "no-such-script.sh")
+        assert missing.returncode == 1 and "POD_SH_START_SCRIPT" in missing.stderr, (arguments, missing.stderr)
+        assert not (root / "curl-args").exists(), "no request was sent"
 
 
 # 8. podd is anyone's: every module imports the standard library and podd itself, nothing else (a hard rule)
