@@ -34,6 +34,8 @@ can leak a pod.
         v
   src/podd/podd-run.sh              ON A POD: one job's command in its own session (pid = session id), command.log,
                                     .podd/exit {exit_status, wall_s}. Nothing about time.
+  src/podd/boot-stock-image.sh      ON A POD, its start command, only for a set requiring podd_boot 1: a stock image
+                                    made one podd can run (sshd, rsync, tini, procps; facts {"podd_boot": 1}).
   src/podd/status.py                python3 -m podd status: prints the status file and every queue. Decides nothing.
 ```
 
@@ -51,8 +53,10 @@ THE PATTERN.
   A client imports `podd.job_contract` and nothing else of podd.
 - Requirements are matched, never assumed: `requires.image` is launched, `gpu` / `gpu_memory_gb_min` / `cpu_min` are
   measured on the pod, `disk_gb_min` is created (the container disk podd asks for) and matched against RunPod's
-  `disk` for the pod, every other key is matched against the facts the IMAGE declares (/etc/podd-facts.json). A pod
-  without declared facts is refused; a pod opened for a set that turns out not to satisfy it is deleted and the set's
+  `disk` for the pod, every other key is matched against the facts the IMAGE declares (/etc/podd-facts.json). A
+  stock image declares none: a set requiring `podd_boot` 1 has its pods started by podd's boot-stock-image.sh (pod.sh
+  `POD_SH_START_SCRIPT`, RunPod's start command), the one place podd puts anything on a pod before a job, and the
+  facts it writes ({"podd_boot": 1}) are matched like any image's. A pod without declared facts is refused; a pod opened for a set that turns out not to satisfy it is deleted and the set's
   jobs FAIL (no create loop). DONE says what was used; the client records it.
 - A client never talks to RunPod: no `pod.sh`, no ssh, no rsync. What it learns of a pod is DONE's `used`.
 - The daemon is the only caller of `pod.sh create` / `delete` and the only process that ssh-es to a pod.

@@ -29,6 +29,9 @@
 #                                             # a CPU pod (no card) of <image>: the first free flavor of <flavors>
 #                                             # (comma-separated, in that order), exactly <vCPU> vCPUs, a container
 #                                             # disk of <disk GB>; the rest as create
+#   POD_SH_START_SCRIPT=<script file> pod.sh create | create-cpu ...
+#                                             # the pod starts with that script (bash -c <its text>) instead of the
+#                                             # image's own start: podd's boot-stock-image.sh for a stock image
 #   pod.sh ssh-config <name>     # (re)write the runpod-<name> block of ~/.ssh/config
 #   pod.sh id <name> | status <name> | delete <name>
 #   pod.sh recorded              # the names of every recorded pod (one per line)
@@ -105,6 +108,23 @@ allowed = [d for d in everything if d not in avoid]
 if not allowed:
     sys.exit("pod.sh: (╯°□°)╯ every datacenter is avoided: " + ",".join(avoid))
 print(json.dumps(allowed))'
+}
+
+# with_the_start_script: the CreatePodRequest JSON on stdin, printed with the pod's start command when
+# $POD_SH_START_SCRIPT names a script file (podd's, for a stock image: boot-stock-image.sh, daemon.py
+# Pod.create_environment): entrypoint ["/bin/bash", "-c"] and cmd [the script's text], REST v2's exec form
+# (references/runpod/docs/api-reference-v2/openapi.json BaseContainerConfig entrypoint / cmd; migrate-from-v1.mdx:
+# v1's dockerStartCmd became args / cmd), overriding the image's ENTRYPOINT and CMD. Unset: the body as it is, the
+# image's own start. A named file that is missing or empty is a loud exit 1, never a pod started without it.
+with_the_start_script() {
+  if [ -z "${POD_SH_START_SCRIPT:-}" ]; then cat; return; fi
+  [ -s "$POD_SH_START_SCRIPT" ] || { echo "pod.sh: (╯°□°)╯ POD_SH_START_SCRIPT=$POD_SH_START_SCRIPT is no script file (missing or empty)" >&2; exit 1; }
+  START_SCRIPT=$POD_SH_START_SCRIPT python3 -c '
+import json, os, sys
+body = json.load(sys.stdin)
+body["entrypoint"] = ["/bin/bash", "-c"]
+body["cmd"] = [open(os.environ["START_SCRIPT"]).read()]
+print(json.dumps(body))'
 }
 
 # field '<python expr over d>': the expressions are this script's own literals, never input, so eval is safe here
@@ -379,7 +399,8 @@ create)
   # 16 MB used with /opt at 5.7 GB, 2026-10-04); no mounts (no pod volume: results come home; podd's /workspace is a
   # directory on the container disk); env {}; startSsh: RunPod injects the account's ssh keys as PUBLIC_KEY
   # ($SECRETS/ssh_ed25519.pub is one of them; v2 does so only when asked, v1 always did); no entrypoint/cmd: the
-  # image's. NO gpu.allowedCudaVersions / minCudaVersion: podd measures the driver on the pod and deletes one below
+  # image's, unless $POD_SH_START_SCRIPT names a start script (with_the_start_script: a stock image's). NO
+  # gpu.allowedCudaVersions / minCudaVersion: podd measures the driver on the pod and deletes one below
   # min_cuda_version (daemon.py old_driver; 2026-10-29: v1's allowedCudaVersions enum stopped at 13.0 and shut out
   # every newer host). dataCenterIds only to avoid podd's avoided datacenters (RUNPOD_DATACENTERS less them); else
   # none: any datacenter.
@@ -390,7 +411,7 @@ body = {"name": os.environ["NAME"], "image": os.environ["IMAGE"], "cloud": "SECU
     "ports": ["22/tcp"], "disk": int(os.environ["DISK_GB"]), "env": {}, "startSsh": True}
 if json.loads(os.environ["DATACENTERS"]) is not None:
     body["dataCenterIds"] = json.loads(os.environ["DATACENTERS"])
-print(json.dumps(body))')
+print(json.dumps(body))' | with_the_start_script)
   create_the_pod "$NAME" gpu "$CARDS" "$body"
   ;;
 create-cpu)
@@ -414,7 +435,7 @@ body = {"name": os.environ["NAME"], "image": os.environ["IMAGE"], "cloud": "SECU
     "env": {}, "startSsh": True}
 if json.loads(os.environ["DATACENTERS"]) is not None:
     body["dataCenterIds"] = json.loads(os.environ["DATACENTERS"])
-print(json.dumps(body))')
+print(json.dumps(body))' | with_the_start_script)
   create_the_pod "$NAME" cpu "$FLAVORS" "$body"
   ;;
 avail-cpu)
@@ -503,6 +524,6 @@ else:
   rm -f $POD_SESSION_FILE $POD_LEASE_FILE; rm $POD_ID_FILE
   ;;
 *)
-  sed -n '2,35p' "$0"; exit 1
+  sed -n '2,38p' "$0"; exit 1
   ;;
 esac

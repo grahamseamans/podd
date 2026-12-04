@@ -32,7 +32,9 @@ THE JOB FILE:
                  pod's container disk, RunPod's containerDiskInGb for it: podd creates a pod for the job with at
                  least that; on a CPU pod at most 10 GB a vCPU, podd.daemon cpu_pod_plan). EVERY OTHER
                  KEY is a fact the image declares in /etc/podd-facts.json, matched by equality: a value, or a list of
-                 acceptable values (an image without the key does not match).
+                 acceptable values (an image without the key does not match). `podd_boot`: 1 for a STOCK image (no
+                 sshd, no facts file of its own: below): podd starts its pod with boot-stock-image.sh, which makes
+                 the pod one podd can run and declares the fact {"podd_boot": 1}.
     cpu          the cores it keeps busy (a positive number), or "all": the pod's whole CPU quota (it runs alone).
     gpu_memory_gb  the card memory it uses (decimal GB; 0 for a CPU job, and 0 whenever requires.gpu is "none").
     expected_s   its wall time ALONE on a pod of normal speed (a FAST host: podd measures the slow ones), from the
@@ -73,7 +75,11 @@ THE JOB FILE:
 AN IMAGE PODD CAN RUN starts sshd with RunPod's PUBLIC_KEY on its own (port 22), carries bash, awk, procps
 (ps/pkill/pgrep) and rsync, and declares its facts in /etc/podd-facts.json (a JSON object; podd measures pod_name,
 pod_id, image, gpu, gpu_memory_gb, cuda_version, cpu, ram_gb, disk_gb, datacenter, cost_per_hr, ready_at itself, so
-an image may not declare those).
+an image may not declare those). A STOCK IMAGE (one podd did not build: Ubuntu / Debian with apt-get, root, e.g.
+mcr.microsoft.com/playwright:v1.65.1-noble) runs when the JOB requires `podd_boot` 1: podd creates its pod with the
+start command src/podd/boot-stock-image.sh (apt-get installs sshd, rsync, tini, procps as missing; the container's
+environment for ssh sessions; sshd with PUBLIC_KEY; /etc/podd-facts.json {"podd_boot": 1}; tini over sleep). The
+image's own ENTRYPOINT / CMD does not run.
 """
 import datetime
 import json
@@ -85,6 +91,8 @@ from pathlib import Path
 JOB, RUNNING, DONE, FAILED = "JOB", "RUNNING", "DONE", "FAILED"
 STATES = (FAILED, DONE, RUNNING, JOB)                  # a stage's state: the first of these present
 COMMAND_LOG = "command.log"                            # the command's stdout + stderr, always pulled back
+PODD_BOOT_FACT = "podd_boot"                           # requires.podd_boot 1: a stock image, started by podd's
+                                                       # boot-stock-image.sh, which declares {"podd_boot": 1}
 POD_MEASURED_REQUIREMENTS = ("image", "gpu", "gpu_memory_gb_min", "cpu_min", "disk_gb_min")   # podd's own; any
                                                                                      # other key is a fact the image
                                                                                      # declares
@@ -232,6 +240,11 @@ def job_problems(job):
             for key in ("gpu_memory_gb_min", "cpu_min", "disk_gb_min"):
                 if key in requires and not (is_number(requires[key]) and requires[key] > 0):
                     problems.append(f"`requires.{key}` must be a positive number")
+            podd_boot = requires.get(PODD_BOOT_FACT, 1)
+            if not (type(podd_boot) is int and podd_boot == 1):
+                problems.append(f"`requires.{PODD_BOOT_FACT}` must be 1 (a stock image podd starts with its "
+                                f"boot-stock-image.sh), got {podd_boot!r}; leave it out for an image "
+                                f"that starts sshd and declares its facts itself")
             for key, value in requires.items():
                 if key not in POD_MEASURED_REQUIREMENTS and acceptable(value) == []:
                     problems.append(f"`requires.{key}` is an empty list: nothing could match")
