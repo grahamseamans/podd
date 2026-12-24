@@ -1962,6 +1962,33 @@ def test_cpu_pods_have_their_own_price_cap_defaulting_to_the_cards_cap():
     assert plan is None and "PRICE CAP" in why and "$0.3/h" in why, why
 
 
+def test_a_job_may_name_the_most_its_pod_costs_an_hour():
+    capped = {**CPU_REQUIRES, "cpu_min": 8, "max_price_per_hour": 0.30}
+    job = a_cpu_job(cpu="all", requires=capped)
+    assert podjobs.job_problems(job) == []
+    assert "`requires.max_price_per_hour` must be a positive" in "\n".join(
+        podjobs.job_problems(a_cpu_job(requires={**capped, "max_price_per_hour": 0})))
+    # a pod up already: only one at or under it, never one whose price is unknown
+    assert podd.unmet_requirements(capped, {**FACTS_CPU, "cpu": 8.0, "cost_per_hr": 0.30}) == []
+    assert "over its most" in podd.unmet_requirements(capped, {**FACTS_CPU, "cpu": 8.0, "cost_per_hr": 0.32})[0]
+    assert "over its most" in podd.unmet_requirements(capped, {**FACTS_CPU, "cpu": 8.0, "cost_per_hr": None})[0]
+    # one booting for a set with no cap, or a higher one, isn't sure to be under it; the other way round it is
+    uncapped = {key: value for key, value in capped.items() if key != "max_price_per_hour"}
+    assert not podd.booting_pod_serves(uncapped, capped, CARDS)
+    assert podd.booting_pod_serves(capped, uncapped, CARDS) and podd.booting_pod_serves(capped, capped, CARDS)
+    # one opened for it: cpu3g ($0.32 at 8 vCPU) is never offered; the config's cap holds over a higher one of its own
+    directory = Path(tempfile.mkdtemp(prefix="podd-job-cap-"))
+    pool = podd.Pool(directory / "secrets", {"cpu_flavors": ["cpu3g", "cpu5c", "cpu3c"], "max_cpu_price_per_hour": 0.60,
+                                             "max_price_per_hour": 0.60, "cards": CARDS, "boot_seconds": 150})
+    pool.cpu_offers = (time.time(), json.loads(json.dumps(CPU_OFFERS)))
+    pool.offers = (time.time(), json.loads(json.dumps(OFFERS)))
+    plan, _ = pool.cpu_plan(capped, [job])
+    assert "cpu3g" not in plan["flavors"] and plan["price_per_hour"] <= 0.30, plan
+    assert podd.price_cap({"max_price_per_hour": 9}, 0.60) == 0.60
+    none, why = pool.cards_to_ask({"image": IMAGE_A, "max_price_per_hour": 0.01})
+    assert none == [] and "under $0.01" in why, why
+
+
 # 7c. a running job's command.log (and its bring_home files) come home while it runs: bring_home_every_s
 def test_the_contract_checks_bring_home_every_s_and_bring_home():
     assert podjobs.job_problems(a_job(bring_home_every_s=10)) == []

@@ -30,7 +30,9 @@ THE JOB FILE:
                  cpu / ram_gb: podd.daemon cpu_pod_plan), `gpu_memory_gb_min` (decimal GB, nvidia-smi's
                  total; never with "none"), `cpu_min` (the pod's CPU quota), `disk_gb_min` (decimal GB of the
                  pod's container disk, RunPod's containerDiskInGb for it: podd creates a pod for the job with at
-                 least that; on a CPU pod at most 10 GB a vCPU, podd.daemon cpu_pod_plan). EVERY OTHER
+                 least that; on a CPU pod at most 10 GB a vCPU, podd.daemon cpu_pod_plan), `max_price_per_hour` ($:
+                 the most its pod may cost an hour, under the config's own cap: podd neither opens nor picks a
+                 dearer one, so a client can hold the money a job may cost before it queues it). EVERY OTHER
                  KEY is a fact the image declares in /etc/podd-facts.json, matched by equality: a value, or a list of
                  acceptable values (an image without the key does not match). `podd_boot`: 1 for a STOCK image (no
                  sshd, no facts file of its own: below): podd starts its pod with boot-stock-image.sh, which makes
@@ -93,7 +95,8 @@ STATES = (FAILED, DONE, RUNNING, JOB)                  # a stage's state: the fi
 COMMAND_LOG = "command.log"                            # the command's stdout + stderr, always pulled back
 PODD_BOOT_FACT = "podd_boot"                           # requires.podd_boot 1: a stock image, started by podd's
                                                        # boot-stock-image.sh, which declares {"podd_boot": 1}
-POD_MEASURED_REQUIREMENTS = ("image", "gpu", "gpu_memory_gb_min", "cpu_min", "disk_gb_min")   # podd's own; any
+POD_MEASURED_REQUIREMENTS = ("image", "gpu", "gpu_memory_gb_min", "cpu_min", "disk_gb_min",
+                             "max_price_per_hour")                                   # podd's own; any
                                                                                      # other key is a fact the image
                                                                                      # declares
 JOB_KEYS = ("command", "inputs", "outputs", "requires", "cpu", "gpu_memory_gb", "expected_s")
@@ -237,7 +240,7 @@ def job_problems(job):
             if gpu == "none" and job.get("gpu_memory_gb", 0) != 0:
                 problems.append(f"`gpu_memory_gb` {job.get('gpu_memory_gb')!r} with `requires.gpu` \"none\": a CPU "
                                 f"pod has no card (0)")
-            for key in ("gpu_memory_gb_min", "cpu_min", "disk_gb_min"):
+            for key in ("gpu_memory_gb_min", "cpu_min", "disk_gb_min", "max_price_per_hour"):
                 if key in requires and not (is_number(requires[key]) and requires[key] > 0):
                     problems.append(f"`requires.{key}` must be a positive number")
             podd_boot = requires.get(PODD_BOOT_FACT, 1)

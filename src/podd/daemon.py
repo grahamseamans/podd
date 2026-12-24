@@ -312,6 +312,10 @@ def unmet_requirements(requires, facts):
         unmet.append(f"cpu {facts.get('cpu')} < {requires['cpu_min']}")
     if "disk_gb_min" in requires and not (facts.get("disk_gb") or 0) >= requires["disk_gb_min"]:
         unmet.append(f"container disk {facts.get('disk_gb')} GB < {requires['disk_gb_min']}")
+    price = facts.get("cost_per_hr")                 # a price not known is not known to be under the most asked
+    if "max_price_per_hour" in requires and not (price is not None
+                                                 and price <= requires["max_price_per_hour"] + 1e-9):
+        unmet.append(f"${price}/h, over its most ${requires['max_price_per_hour']}/h")
     for key, value in requires.items():
         if key in job_contract.POD_MEASURED_REQUIREMENTS:
             continue
@@ -348,6 +352,8 @@ def booting_pod_serves(opened_for, wanted, cards):
     for minimum in ("gpu_memory_gb_min", "cpu_min", "disk_gb_min"):
         if opened_for.get(minimum, 0) < wanted.get(minimum, 0):
             return False
+    if opened_for.get("max_price_per_hour", math.inf) > wanted.get("max_price_per_hour", math.inf):
+        return False
     return all(key in opened_for and set(map(json.dumps, job_contract.acceptable(opened_for[key])))
                <= set(map(json.dumps, job_contract.acceptable(value)))
                for key, value in wanted.items() if key not in job_contract.POD_MEASURED_REQUIREMENTS)
@@ -529,6 +535,12 @@ def pods_to_open(backlog, pods, new_pod_capacity, room, boot_seconds):
             break
         opened += 1
     return opened
+
+
+def price_cap(requires, config_cap):
+    """The most a pod opened for this set may cost an hour (pure): the config's cap, or the set's own
+    max_price_per_hour when lower."""
+    return min(config_cap, requires.get("max_price_per_hour", config_cap))
 
 
 def affordable_cards(cards, offers, max_price_per_hour):
@@ -1484,6 +1496,7 @@ class Pool:
         cheapest first (affordable_cards; pod.sh avail, at most every OFFERS_SECONDS). No card: why, for the stock
         wait (no_pod_miss), which says it and bounds it."""
         accepted = cards_for(requires, self.config["cards"])
+        cap = price_cap(requires, self.config["max_price_per_hour"])
         if self.offers is None or time.time() - self.offers[0] > OFFERS_SECONDS:
             asked = subprocess.run([str(POD_SCRIPT), "avail", ",".join(card["name"] for card in self.config["cards"])],
                                    text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
@@ -1492,10 +1505,10 @@ class Pool:
                 return [], (f"pod.sh avail exited {asked.returncode}: {asked.stderr.strip()} (RunPod's prices and "
                             f"stock could not be read)")
             self.offers = (time.time(), json.loads(asked.stdout))
-        cards = affordable_cards(accepted, self.offers[1], self.config["max_price_per_hour"])
+        cards = affordable_cards(accepted, self.offers[1], cap)
         if cards:
             return cards, None
-        return [], (f"PRICE CAP: no card the set accepts is priced at or under ${self.config['max_price_per_hour']}"
+        return [], (f"PRICE CAP: no card the set accepts is priced at or under ${cap}"
                     f"/h. Wanted: " + "; ".join(f"{card} {self.offers[1].get(card)}" for card in accepted))
 
     def cpu_plan(self, requires, jobs):
@@ -1510,7 +1523,7 @@ class Pool:
                               f"prices could not be read)")
             self.cpu_offers = (time.time(), json.loads(asked.stdout))
         return cpu_pod_plan(jobs, requires, self.config["cpu_flavors"], self.cpu_offers[1],
-                            self.config["max_cpu_price_per_hour"],
+                            price_cap(requires, self.config["max_cpu_price_per_hour"]),
                             self.cpu_vcpu_ceiling.get(requirement_key(requires)))
 
     def no_pod_miss(self, key, attempt, why):
