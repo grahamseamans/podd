@@ -543,6 +543,15 @@ def price_cap(requires, config_cap):
     return min(config_cap, requires.get("max_price_per_hour", config_cap))
 
 
+def boot_deadline(requires, boot_seconds):
+    """(The seconds a pod opened for this set may boot, what says so) (pure): BOOT_DEADLINE_FACTOR x boot_seconds, or the
+    set's own max_boot_seconds when shorter."""
+    longest = BOOT_DEADLINE_FACTOR * boot_seconds
+    if requires.get("max_boot_seconds", longest) < longest:
+        return requires["max_boot_seconds"], "its set's max_boot_seconds"
+    return longest, f"{BOOT_DEADLINE_FACTOR} x boot_seconds {boot_seconds}"
+
+
 def affordable_cards(cards, offers, max_price_per_hour):
     """THE PRICE CAP (pure). cards: the names a set accepts; offers: pod.sh avail's JSON ({card: {price_per_hour,
     stock: {datacenter: status}}} or null) -> EVERY card at or under the cap, the ones some datacenter lists in stock
@@ -1580,23 +1589,23 @@ class Pool:
         no waiting job of a set it serves (booting_pod_serves) is left unplaced, the ready pods took them all
         (2026-11-06: two pods still booting when the five jobs they were opened for had started elsewhere came up to
         nothing, 5.9 and 13.7 min billed, $0.14 of $0.333) -- or when its ssh is not up BOOT_DEADLINE_FACTOR x
-        boot_seconds after its create began (that day's 3090 in EU-CZ-1 took 630 s against 109-176 s for the
+        boot_seconds (or its set's own max_boot_seconds: boot_deadline) after its create began (that day's 3090 in EU-CZ-1 took 630 s against 109-176 s for the
         others): a boot failure, a miss of its set (NoPodWait), so a needed pod is created again after the backoff, and
         its datacenter is avoided by its kind's creates for DID_NOT_BOOT_DATACENTER_HOURS, recorded HERE, before this
         pass's open_pods (2026-11-13: the replacement opened in the cancel's own pass landed in the same US-CA-2 and
         missed the deadline too). A pod whose create has not recorded its id yet is left to the next pass, so a pod
         RunPod made is never lost unrecorded."""
-        deadline_s = BOOT_DEADLINE_FACTOR * self.config["boot_seconds"]
         for pod in list(self.pods.values()):
             if pod.state != "booting" or pod.cancel_reason is not None or pod.recorded_pod_id() is None:
                 continue
             booted_s = time.time() - (pod.boot_started_s or time.time())
+            deadline_s, whose = boot_deadline(pod.requires, self.config["boot_seconds"])
             if not any(booting_pod_serves(pod.requires, job["requires"], self.config["cards"])
                        for _, job in unplaced):
                 pod.cancel(f"surplus: no waiting job is left for it ({booted_s:.0f} s into its boot)")
             elif booted_s > deadline_s:
-                pod.cancel(f"{BOOT_DEADLINE_SAID} ({deadline_s:.0f} s: {BOOT_DEADLINE_FACTOR} x boot_seconds "
-                           f"{self.config['boot_seconds']}), {booted_s:.0f} s into its boot")
+                pod.cancel(f"{BOOT_DEADLINE_SAID} ({deadline_s:.0f} s: {whose}), "
+                           f"{booted_s:.0f} s into its boot")
                 self.avoid_datacenter(pod, "did not boot", pod.cancel_reason, DID_NOT_BOOT_DATACENTER_HOURS)
 
     def open_pods(self, unplaced, ready, waiting_keys):

@@ -107,7 +107,8 @@ stopped part-way, + a record in `attempts`).
 
 - `requires.image` is what podd launches; `gpu` (`"any"`, a list of card names, or `"none"`: a CPU pod),
   `gpu_memory_gb_min`, `cpu_min` are measured on the pod; `max_price_per_hour` ($, optional) is the most its pod may
-  cost an hour, under the config's cap (podd neither opens nor picks a dearer one); `disk_gb_min` (decimal GB of container disk, optional) is
+  cost an hour, under the config's cap (podd neither opens nor picks a dearer one); `max_boot_seconds` (optional) is the longest a pod opened for it may
+  boot, when shorter than the boot deadline (past it: stopped, its datacenter avoided a while, another opened); `disk_gb_min` (decimal GB of container disk, optional) is
   what podd creates the pod with when it is more than the default (30 GB on a GPU pod, 20 on a CPU pod; a CPU pod
   gets 1 vCPU for every 10 GB, so a large disk makes it larger), matched against RunPod's `disk` for the
   pod; every other key is matched against the facts the image declares in `/etc/podd-facts.json` (below).

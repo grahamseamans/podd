@@ -1962,6 +1962,35 @@ def test_cpu_pods_have_their_own_price_cap_defaulting_to_the_cards_cap():
     assert plan is None and "PRICE CAP" in why and "$0.3/h" in why, why
 
 
+def test_a_job_may_name_the_longest_its_pod_boots():
+    patient, hurried = {**CPU_REQUIRES}, {**CPU_REQUIRES, "max_boot_seconds": 130}
+    assert podjobs.job_problems(a_cpu_job(requires=hurried)) == []
+    assert "`requires.max_boot_seconds` must be a positive" in "\n".join(
+        podjobs.job_problems(a_cpu_job(requires={**hurried, "max_boot_seconds": 0})))
+    assert podd.boot_deadline(patient, 150)[0] == 450
+    assert podd.boot_deadline(hurried, 150) == (130, "its set's max_boot_seconds")
+    assert podd.boot_deadline({**hurried, "max_boot_seconds": 9000}, 150)[0] == 450, "never past podd's own"
+    # it says nothing of a pod that is up, whoever's
+    assert podd.unmet_requirements(hurried, FACTS_CPU) == podd.unmet_requirements(patient, FACTS_CPU) == []
+    pool, _ = no_pod_pool(Path(tempfile.mkdtemp(prefix="podd-boot-most-")), jobs=1)
+    saved = podd.Pod, podd.STATUS_FILE
+    podd.Pod, podd.STATUS_FILE = PodThatBootsForever, Path(tempfile.mkdtemp(prefix="podd-boot-most-")) / "PODS.json"
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            pool.step()
+            pod = pool.pods["podd-g1"]
+            pod.requires = {**pod.requires, "max_boot_seconds": 130}
+            pod.boot_started_s -= 125
+            pool.cancel_boots([(None, {"requires": pod.requires})])
+            assert pod.cancel_reason is None, "inside its own deadline"
+            pod.boot_started_s -= 10
+            pool.cancel_boots([(None, {"requires": pod.requires})])
+        assert pod.cancel_reason.startswith(podd.BOOT_DEADLINE_SAID) and "max_boot_seconds" in pod.cancel_reason
+    finally:
+        podd.Pod, podd.STATUS_FILE = saved
+        podd.AVOIDED_DATACENTERS_FILE.unlink(missing_ok=True)
+
+
 def test_a_job_may_name_the_most_its_pod_costs_an_hour():
     capped = {**CPU_REQUIRES, "cpu_min": 8, "max_price_per_hour": 0.30}
     job = a_cpu_job(cpu="all", requires=capped)
